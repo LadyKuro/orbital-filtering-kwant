@@ -187,9 +187,15 @@ class Rotated2D:
         """Attach left and right square leads."""
         a = self.a
 
+        # The lead Hamiltonian is diagonal in orbital space, so every lead
+        # mode can be chosen as a pure pz, py or px mode. Telling Kwant
+        # this fixes the basis inside degenerate subspaces (e.g. py and pz
+        # modes with equal k), which the envelope formula relies on.
+        Q = np.diag([0, 1, 2])                   # pz, py, px
+
         # left lead
         sym_left = kwant.TranslationalSymmetry((-a, 0))
-        lead_left = kwant.Builder(sym_left)
+        lead_left = kwant.Builder(sym_left, conservation_law=Q)
         for y in range(self.width):
             lead_left[lat(0, y)] = self.t0()
         lead_left[kwant.builder.HoppingKind((1, 0), lat, lat)] = self.t1(0)
@@ -198,7 +204,7 @@ class Rotated2D:
 
         # right lead
         sym_right = kwant.TranslationalSymmetry((a, 0))
-        lead_right = kwant.Builder(sym_right)
+        lead_right = kwant.Builder(sym_right, conservation_law=Q)
         for y in range(self.width):
             lead_right[lat(self.L1 + self.L2 + self.L3, y)] = self.t0()
         lead_right[kwant.builder.HoppingKind((1, 0), lat, lat)] = self.t1(0)
@@ -395,50 +401,106 @@ class Rotated2D:
 
         return bin_centers, O_total
 
-    def transmitted_Lz_envelope(self, energy=0.0, operator=Lz):
+    # -------------------------------------------------------------
+    #  Transmitted orbital state (Sec. III.C and its appendix)
+    # -------------------------------------------------------------
+    def _label_lead_modes(self, sm, lead, outgoing):
         """
-        L_z^max = (2/N) * sum_p |rho_{yp,xp}|  for the unpolarized equal-flux
-        mixture of incoming left-lead modes, where rho = t t^dagger is the
-        transmitted coherence matrix and the sum runs over pairs of outgoing
-        right-lead modes (n, m) coupled by the operator (py <-> px, same
-        transverse channel p -- automatically selected by the matrix element).
+        Orbital, transverse channel and norm of the propagating modes of a lead.
 
-        Implementation note: rather than classifying modes by orbital/channel
-        by hand, we use the operator matrix elements M_nm = <u_n|Lz|u_m>
-        between outgoing modes. Pairs not coupled by Lz (different transverse
-        channel, or involving pz) have M_nm = 0 by the orthogonality argument
-        of the derivation, so the generic sum
+        Returns (orb, chan, g): orb in {0: pz, 1: py, 2: px}, chan in 1..W,
+        g = <u_n|u_n> = 1/|v_n| (Kwant normalizes modes to unit current).
+        Modes are pure orbitals because the leads carry a conservation law.
+        """
+        modes = sm.lead_info[lead]
+        n = modes.wave_functions.shape[1] // 2           # incoming first, then outgoing
+        wf = modes.wave_functions[:, n:] if outgoing else modes.wave_functions[:, :n]
+        nuc = wf.shape[0] // self.norb
+        u = wf.T.reshape(-1, nuc, self.norb)              # (mode, site, orbital)
 
-            L_env = (2/N) * sum_{n<m} |rho_mn| * |M_nm| / sqrt(N_nn N_mm)
+        j = np.array([s.pos[1] for s in self.syst.leads[lead].sites[:nuc]]) / self.a + 1
+        c = np.arange(1, self.width + 1)
+        phi = np.sqrt(2 / (self.width + 1)) * np.sin(np.outer(c, j) * np.pi / (self.width + 1))
 
-        reduces to the appendix formula without manual bookkeeping, and stays
-        correct if the lead is ever modified (e.g. onsite disorder in tests).
-        Returns 0.0 if the right lead carries no propagating modes.
+        w_orb = np.sum(np.abs(u) ** 2, axis=1)            # (mode, orbital)
+        orb = np.argmax(w_orb, axis=1)
+        proj = np.sum(np.abs(np.einsum('cs,msi->mci', phi, u)) ** 2, axis=2)
+        chan = 1 + np.argmax(proj, axis=1)
+        return orb, chan, w_orb.sum(axis=1)
+
+    def transmitted_orbital_state(self, energy=0.0):
+        """
+        Transmitted orbital state in the right lead for an unpolarized
+        (equal-flux) injection of all incoming left-lead modes.
+
+        With A = sqrt(G) t (density amplitudes) and D = A A^dagger, each
+        channel c with both (py, c) and (px, c) open defines a pseudospin:
+            w_c     = D_yy + D_xx                      channel density
+            s_perp  = 2 |D_xy| / w_c                   dipole oscillation amplitude
+            s_z     = (D_yy - D_xx) / w_c              quadrupole (conserved)
+            delta   = arg D_xy                         precession phase at x = 0
+            purity  = sqrt(s_perp^2 + s_z^2)
+        and
+            Lz_max  = sum_c 2|D_xy| / Tr D  = f * s_perp_mean
+            f       = sum_c w_c / Tr D                 share of density able to carry Lz
+            s_perp_mean = sum_c w_c s_perp / sum_c w_c (in-plane polarization)
+            T       = Tr(t t^dagger)                   flux transmission
+
+        Also returned for per-input analysis: A, and the labels
+        (orb_out, chan_out), (orb_in, chan_in) of its rows and columns.
         """
         sm = kwant.smatrix(self.syst, energy)
-        t = sm.submatrix(1, 0)                        # (n_out_R, n_in_L)
-        n_out = t.shape[0]
-        if n_out == 0:
-            return 0.0
+        t = sm.submatrix(1, 0)                            # (n_out_R, n_in_L)
+        out = dict(T=0.0, trD=0.0, Lz_max=0.0, f=0.0, s_perp_mean=np.nan,
+                   purity_mean=np.nan, channels=np.zeros(0, int),
+                   w=np.zeros(0), s_perp=np.zeros(0), s_z=np.zeros(0),
+                   delta=np.zeros(0), purity=np.zeros(0))
+        if t.size == 0:                                   # closed lead
+            return out
 
-        modes = sm.lead_info[1]
-        wf = modes.wave_functions[:, n_out:]          # outgoing modes only
-        nuc = wf.shape[0] // self.norb
-        u = wf.T.reshape(n_out, nuc, self.norb)       # (n, sites_uc, norb)
+        orb_out, chan_out, g_out = self._label_lead_modes(sm, 1, outgoing=True)
+        orb_in, chan_in, _ = self._label_lead_modes(sm, 0, outgoing=False)
+        A = np.sqrt(g_out)[:, None] * t
+        D = A @ A.conj().T
+        trD = np.real(np.trace(D))
+        out.update(T=np.sum(np.abs(t) ** 2), trD=trD, A=A,
+                   orb_out=orb_out, chan_out=chan_out,
+                   orb_in=orb_in, chan_in=chan_in)
 
-        rho = t @ t.conj().T                          # transmitted coherences
-        M = np.einsum('nsi,ij,msj->nm', u.conj(), operator, u)
-        G = np.einsum('nsi,msi->nm', u.conj(), u)     # mode overlaps (diag ~ norms)
+        ch, w, Dxy, Dyy, Dxx = [], [], [], [], []
+        for c in range(1, self.width + 1):
+            ny = np.flatnonzero((orb_out == 1) & (chan_out == c))
+            nx = np.flatnonzero((orb_out == 2) & (chan_out == c))
+            if len(ny) == 1 and len(nx) == 1:             # both open -> pseudospin exists
+                ny, nx = ny[0], nx[0]
+                ch.append(c)
+                Dyy.append(np.real(D[ny, ny]))
+                Dxx.append(np.real(D[nx, nx]))
+                Dxy.append(D[nx, ny])
+        if not ch or trD <= 0.0:
+            return out
 
-        N = np.real(np.sum(np.diag(rho) * np.diag(G)))
-        if N <= 1e-14:
-            return 0.0
+        Dyy, Dxx, Dxy = np.array(Dyy), np.array(Dxx), np.array(Dxy)
+        w = Dyy + Dxx
+        with np.errstate(invalid='ignore', divide='ignore'):
+            s_perp = 2 * np.abs(Dxy) / w
+            s_z = (Dyy - Dxx) / w
+        purity = np.hypot(s_perp, s_z)
+        wsum = w.sum()
+        out.update(channels=np.array(ch), w=w, s_perp=s_perp, s_z=s_z,
+                   delta=np.angle(Dxy), purity=purity,
+                   Lz_max=2 * np.abs(Dxy).sum() / trD,
+                   f=wsum / trD)
+        if wsum > 0:
+            out.update(s_perp_mean=np.sum(w * s_perp) / wsum,
+                       purity_mean=np.sum(w * purity) / wsum)
+        return out
 
-        # envelope: sum of |coherence * matrix element| over distinct pairs;
-        # factor 2 because (n,m) and (m,n) are the conjugate halves of the
-        # same sinusoid (cf. 2 Im[...] in the derivation)
-        env = 0.0
-        for n in range(n_out):
-            for m in range(n + 1, n_out):
-                env += 2.0 * np.abs(rho[m, n] * M[n, m])
-        return env / N
+    def transmitted_Lz_envelope(self, energy=0.0):
+        """
+        L_z^max of Eq. (Lzmax); see transmitted_orbital_state for the rest.
+        Kept for the existing figure scripts: returns 0 when (almost) nothing
+        is transmitted. New analyses should mask with state["T"] instead.
+        """
+        s = self.transmitted_orbital_state(energy)
+        return 0.0 if s["trD"] <= 1e-14 else s["Lz_max"]

@@ -78,3 +78,27 @@ def test_rotation_produces_finite_polarization_somewhere():
     vals = [make(theta=th).transmitted_Lz_envelope(energy=E)
             for th in (0.3, 0.5) for E in (-0.8, 0.3, 0.9)]
     assert max(vals) > 1e-3
+
+
+# ----------------------------------------------------------------------
+#  Transmitted orbital state: labels, normalization, decomposition
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize("E", [-0.8, 0.3, 0.9])
+def test_lead_modes_are_labelled_pure_and_unit_current(E):
+    """Conservation law -> every mode is one orbital in one transverse
+    channel, and its norm is 1/|v| (Kwant's unit-current normalization)."""
+    wire = make(theta=0.4)
+    sm = kwant.smatrix(wire.syst, E)
+    orb, chan, g = wire._label_lead_modes(sm, 1, outgoing=True)
+    v = sm.lead_info[1].velocities[len(orb):]
+    assert np.allclose(g * np.abs(v), 1.0)
+    assert len(set(zip(orb, chan))) == len(orb)          # at most one mode per (orbital, c)
+
+
+@pytest.mark.parametrize("theta", [0.3, 0.7, 1.2])
+def test_orbital_state_decomposition(theta):
+    """Lz_max = f * s_perp_mean, all pseudospins inside the Bloch sphere."""
+    s = make(theta=theta).transmitted_orbital_state(energy=E_TEST)
+    assert np.isclose(s["Lz_max"], s["f"] * s["s_perp_mean"], atol=1e-12)
+    assert 0.0 <= s["f"] <= 1.0 + 1e-12
+    assert np.all(s["purity"] <= 1.0 + 1e-10)
