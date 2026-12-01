@@ -6,8 +6,8 @@ Axis convention (this version):
     x-axis = energy E
     y-axis = rotation angle theta/pi
 
-Each pixel is one smatrix call (cheap after the buffer shrink), and the
-grid is embarrassingly parallel -> joblib over all (theta, E) pairs.
+The junction depends only on theta, so each angle is built once and all
+energies are scanned on it; joblib parallelizes over angles.
 
 The plot overlays the analytic sub-band edges of the square leads (from
 the orbital-resolved dispersions). With energy on the x-axis these are
@@ -67,15 +67,20 @@ def lead_subband_edges(params):
 # =======================================================================
 # The 2D scan
 # =======================================================================
-def _one_pixel(params, theta, energy):
+def _one_row(params, theta, energies):
+    """One angle: build the junction once, then scan all energies.
+    The system depends only on theta, so rebuilding it per pixel is wasted work."""
     wire = Rotated2D(**dict(params, theta=theta))
     wire.build()
-    try:
-        return wire.transmitted_Lz_envelope(energy=energy)
-    except Exception:
-        # A closed lead already gives 0.0 inside transmitted_Lz_envelope;
-        # anything raised here is a real failure -> NaN, reported below.
-        return np.nan
+    row = np.empty(len(energies))
+    for k, energy in enumerate(energies):
+        try:
+            row[k] = wire.transmitted_Lz_envelope(energy=energy)
+        except Exception:
+            # A closed lead already gives 0.0 inside transmitted_Lz_envelope;
+            # anything raised here is a real failure -> NaN, reported below.
+            row[k] = np.nan
+    return row
 
 
 def map_Lz_energy_theta(params, energies, thetas, n_jobs=-1, verbose=5):
@@ -83,11 +88,11 @@ def map_Lz_energy_theta(params, energies, thetas, n_jobs=-1, verbose=5):
     Returns Lz_map with shape (len(thetas), len(energies)) ---
     row = angle, column = energy, ready for
     pcolormesh(energies, thetas, Lz_map).
+    Parallel over angles; each job builds its system once.
     """
-    grid = [(th, en) for th in thetas for en in energies]
-    vals = Parallel(n_jobs=n_jobs, verbose=verbose)(
-        delayed(_one_pixel)(params, th, en) for th, en in grid)
-    Lz_map = np.array(vals, dtype=float).reshape(len(thetas), len(energies))
+    rows = Parallel(n_jobs=n_jobs, verbose=verbose)(
+        delayed(_one_row)(params, th, energies) for th in thetas)
+    Lz_map = np.array(rows, dtype=float)
     n_bad = int(np.isnan(Lz_map).sum())
     if n_bad:
         print(f"WARNING: {n_bad} of {Lz_map.size} pixels failed (stored as NaN), "
